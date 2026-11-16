@@ -12,6 +12,7 @@ export class SyntheticFfmpegMediaSource {
     model = 'Ring Video Doorbell',
     serialNumber = 'RING-HKSV-STANDBY',
     durationSeconds = 6,
+    isOffline = false,
   } = {}) {
     this.ffmpegPath = ffmpegPath;
     this.name = name;
@@ -19,6 +20,7 @@ export class SyntheticFfmpegMediaSource {
     this.serialNumber = serialNumber;
     this.firmwareRevision = '1.0.0';
     this.durationSeconds = durationSeconds;
+    this.isOffline = Boolean(isOffline);
     this.hasBattery = false;
     this.batteryLevel = null;
     this.hasLowBattery = false;

@@ -11,9 +11,17 @@ import {
   writeJsonAtomic,
 } from './config.mjs';
 import { RingCameraMediaSource, RingHksvDoorbell } from './hksv-delegate.mjs';
+import { RingRestClient } from 'ring-client-api/rest-client';
 import { installPushReceiverDecryptPatch } from './media-pipeline.mjs';
+import {
+  generateTotpCode,
+  getDeterministicRingSystemId,
+  installRingAuthHardening,
+  loadRingCredentialsEnv,
+} from './ring-auth-hardening.mjs';
 import { SyntheticFfmpegMediaSource } from './synthetic-source.mjs';
 
+installRingAuthHardening();
 installPushReceiverDecryptPatch();
 
 export function selectRingCamera(cameras, config) {
@@ -71,6 +79,7 @@ export async function startService({
     let ringApi = null;
     let activeToken = null;
     let persistedToken = config.ringRefreshToken || null;
+    let lastFailedToken = null;
     let pendingTokenToPersist = null;
     let connectingRing = false;
     let stopping = false;
@@ -78,6 +87,11 @@ export async function startService({
     const standbySource = new SyntheticFfmpegMediaSource({
       ffmpegPath: config.ffmpegPath,
       name: `${config.accessoryName} (Standby)`,
+    });
+    const expiredOfflineSource = new SyntheticFfmpegMediaSource({
+      ffmpegPath: config.ffmpegPath,
+      name: `${config.accessoryName} (Offline)`,
+      isOffline: true,
     });
 
     const writeStatus = () => {
@@ -163,7 +177,13 @@ export async function startService({
         return;
       }
       const token = pendingTokenToPersist || latestConfig.ringRefreshToken;
-      if (!token || (token === activeToken && ringState === 'connected')) {
+      if (!token) {
+        return;
+      }
+      if (token === activeToken && ringState === 'connected') {
+        return;
+      }
+      if (token === lastFailedToken) {
         return;
       }
 
@@ -183,7 +203,8 @@ export async function startService({
         let pushRegPromise = null;
         candidateApi = new RingApi({
           refreshToken: token,
-          cameraStatusPollingSeconds: 20,
+          cameraStatusPollingSeconds: 300,
+          systemId: getDeterministicRingSystemId(),
           avoidSnapshotBatteryDrain: true,
           controlCenterDisplayName: process.env.RING_CONTROL_CENTER_NAME || 'ring-hksv-local-bridge',
           ffmpegPath: latestConfig.ffmpegPath,
@@ -283,7 +304,41 @@ export async function startService({
             ringApi = null;
           }
         }
-        ringState = `auth_or_connect_error: ${err.message}`;
+        if (String(err.message || '').includes('Refresh token is not valid')) {
+          const creds = loadRingCredentialsEnv(stateDir);
+          if (creds?.email && creds?.password && creds?.totpSecret) {
+            try {
+              const rc = new RingRestClient({
+                email: creds.email,
+                password: creds.password,
+                systemId: getDeterministicRingSystemId(),
+                controlCenterDisplayName: process.env.RING_CONTROL_CENTER_NAME || 'ring-hksv-local-bridge',
+              });
+              let authResp;
+              try {
+                authResp = await rc.getCurrentAuth();
+              } catch (e2) {
+                if (rc.promptFor2fa) {
+                  authResp = await rc.getAuth(generateTotpCode(creds.totpSecret));
+                } else {
+                  throw e2;
+                }
+              }
+              if (authResp?.refresh_token) {
+                persistRotatedToken(authResp.refresh_token);
+                activeToken = null;
+                ringState = 'reconnecting: Auto-renewed Ring token via TOTP';
+                writeStatus();
+                return;
+              }
+            } catch {}
+          }
+          lastFailedToken = token;
+          ringState = 'auth_expired: Ring refresh token expired; re-authentication required';
+          doorbell?.setMediaSource(expiredOfflineSource);
+        } else {
+          ringState = `auth_or_connect_error: ${err.message}`;
+        }
         activeToken = null;
         writeStatus();
       } finally {
@@ -298,7 +353,19 @@ export async function startService({
       if (pendingTokenToPersist) {
         persistRotatedToken(pendingTokenToPersist);
       }
-      if (ringState !== 'connected') {
+      if (ringState === 'connected' && ringApi?.restClient && !ringApi.restClient.refreshToken) {
+        ringState = 'reconnecting: Ring session dropped; retrying persisted token';
+        activeToken = null;
+        writeStatus();
+      }
+      let diskToken = null;
+      try {
+        diskToken = loadOrCreateConfig(stateDir).config.ringRefreshToken;
+      } catch {}
+      if (diskToken && diskToken !== activeToken && diskToken !== lastFailedToken) {
+        persistedToken = diskToken;
+        connectRingIfConfigured().catch(() => {});
+      } else if (ringState !== 'connected' && !String(ringState).startsWith('auth_expired')) {
         connectRingIfConfigured().catch(() => {});
       }
       try {

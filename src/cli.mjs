@@ -12,8 +12,15 @@ import {
   updateRefreshToken,
 } from './config.mjs';
 import { installPushReceiverDecryptPatch, withTimeoutAndAbort } from './media-pipeline.mjs';
+import {
+  generateTotpCode,
+  getDeterministicRingSystemId,
+  installRingAuthHardening,
+  loadRingCredentialsEnv,
+} from './ring-auth-hardening.mjs';
 import { selectRingCamera } from './service.mjs';
 
+installRingAuthHardening();
 installPushReceiverDecryptPatch();
 
 export function parseCliArgs(args = []) {
@@ -136,6 +143,7 @@ export async function authenticateAndPersistRing({
   let lastPersistError = null;
   const api = apiFactory({
     refreshToken: initialRefreshToken,
+    systemId: getDeterministicRingSystemId(),
     controlCenterDisplayName: process.env.RING_CONTROL_CENTER_NAME || 'ring-hksv-local-bridge',
   });
 
@@ -277,6 +285,39 @@ async function runAuth(stateDir, flags) {
     if (!refreshToken) {
       throw new Error('No refresh token received on stdin');
     }
+  } else if (flags.has('--from-credentials-env')) {
+    const creds = loadRingCredentialsEnv(stateDir);
+    if (!creds) {
+      throw new Error('Missing RING_EMAIL or RING_PASSWORD in credentials.env');
+    }
+    const explicitCodeFlag = Array.from(flags).find((f) => f.startsWith('--2fa-code='));
+    const explicitCode = explicitCodeFlag ? explicitCodeFlag.slice('--2fa-code='.length).trim() : '';
+    const restClient = new RingRestClient({
+      email: creds.email,
+      password: creds.password,
+      systemId: getDeterministicRingSystemId(),
+      controlCenterDisplayName: process.env.RING_CONTROL_CENTER_NAME || 'ring-hksv-local-bridge',
+    });
+    let authResp;
+    if (explicitCode) {
+      authResp = await restClient.getAuth(explicitCode);
+    } else {
+      try {
+        authResp = await restClient.getCurrentAuth();
+      } catch (err) {
+        if (restClient.promptFor2fa) {
+          if (creds.totpSecret) {
+            authResp = await restClient.getAuth(generateTotpCode(creds.totpSecret));
+          } else {
+            console.log(JSON.stringify({ ok: false, needs2fa: true, prompt: restClient.promptFor2fa }));
+            return;
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+    refreshToken = authResp.refresh_token;
   } else {
     console.log('=== Ring Account Authentication (saved locally with 0600 permissions) ===');
     const email = await promptLine('Ring Email: ');
@@ -287,6 +328,7 @@ async function runAuth(stateDir, flags) {
     const restClient = new RingRestClient({
       email,
       password,
+      systemId: getDeterministicRingSystemId(),
       controlCenterDisplayName: process.env.RING_CONTROL_CENTER_NAME || 'ring-hksv-local-bridge',
     });
 

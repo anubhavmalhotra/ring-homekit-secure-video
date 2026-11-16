@@ -11,6 +11,8 @@ import {
   EventTriggerOption,
   H264Level,
   H264Profile,
+  HAPStatus,
+  HapStatusError,
   HDSProtocolError,
   HDSProtocolSpecificErrorReason,
   MediaContainerType,
@@ -88,6 +90,10 @@ export class RingCameraMediaSource {
 
   get isCharging() {
     return Boolean(this.camera.isCharging);
+  }
+
+  get isOffline() {
+    return Boolean(this.camera.isOffline || (this.camera.restClient && !this.camera.restClient.refreshToken));
   }
 
   startEventListeners() {
@@ -1214,6 +1220,9 @@ export class RingHksvDoorbell {
   }
 
   async #resolveSnapshot(request) {
+    if (this.mediaSource.isOffline) {
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    }
     // 1. Fresh frame extracted from a recent live/recording session (< 60s old)
     if (this.cachedSnapshot && Date.now() - this.cachedSnapshotAt < 60_000) {
       return this.cachedSnapshot;
@@ -1259,6 +1268,11 @@ export class RingHksvDoorbell {
     const sessionID = request.sessionID;
     if (this.destroyed || !this.isHomeKitCameraActive()) {
       throw new Error('Cannot prepare Live View stream while camera is disabled or destroyed');
+    }
+    if (this.mediaSource.isOffline) {
+      this.stats.lastError = 'Live View unavailable: Ring session expired or camera offline';
+      this.#emitStatus();
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
     const placeholder = {
       sessionID,
@@ -1357,11 +1371,32 @@ export class RingHksvDoorbell {
     }
 
     if (request.type === StreamRequestTypes.START) {
+      let replied = false;
+      const replyOnce = (err) => {
+        if (replied) return;
+        replied = true;
+        callback(err);
+      };
+      const earlyAckTimer = setTimeout(() => {
+        replyOnce();
+      }, 1500);
+      earlyAckTimer.unref?.();
+
       this.#startLiveStream(sessionInfo, request)
-        .then(() => callback())
+        .then(() => {
+          clearTimeout(earlyAckTimer);
+          replyOnce();
+        })
         .catch((err) => {
+          clearTimeout(earlyAckTimer);
           this.#stopLiveStream(sessionID);
-          callback(err);
+          if (!replied) {
+            replyOnce(err);
+          } else {
+            try {
+              this.controller.forceStopStreamingSession?.(sessionID);
+            } catch {}
+          }
         });
       return;
     }

@@ -606,7 +606,7 @@ export function repackageOpusRtpPacket(rawRtpBuffer, state, { sampleRateKhz = 24
     state.newEpoch = false;
   }
 
-  const delta48 = (ts48 - state.baseTs48) >>> 0;
+  const delta48 = (ts48 - state.baseTs48) | 0;
   const outTs = (state.baseTsOut + Math.round((delta48 * effRate) / 48)) >>> 0;
   pkt.header.timestamp = outTs;
   state.lastTsOut = outTs;
@@ -646,7 +646,7 @@ export function repackageRtcpSenderReport(rawRtcpBuffer, state, { isOpusAudio = 
         state.baseTs48 = srTsIn;
         state.baseTsOut = srTsIn;
       }
-      const delta48 = (srTsIn - state.baseTs48) >>> 0;
+      const delta48 = (srTsIn - state.baseTs48) | 0;
       const scaledTs = (state.baseTsOut + Math.round((delta48 * effRate) / 48)) >>> 0;
       buf.writeUInt32BE(scaledTs, 16);
     } else {

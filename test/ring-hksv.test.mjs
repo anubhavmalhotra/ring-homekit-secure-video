@@ -9,6 +9,7 @@ import test from 'node:test';
 import { ReplaySubject, Subject } from 'rxjs';
 import {
   Characteristic,
+  HAPStatus,
   HDSProtocolError,
   Service,
   StreamRequestTypes,
@@ -48,6 +49,11 @@ import { RingCameraMediaSource, RingHksvDoorbell } from '../src/hksv-delegate.mj
 import { SyntheticFfmpegMediaSource } from '../src/synthetic-source.mjs';
 import { selectRingCamera, startService } from '../src/service.mjs';
 import { authenticateAndPersistRing, parseCliArgs } from '../src/cli.mjs';
+import {
+  generateTotpCode,
+  getDeterministicRingSystemId,
+  installRingAuthHardening,
+} from '../src/ring-auth-hardening.mjs';
 
 function makeBox(type, payload = Buffer.alloc(0), use64Bit = false) {
   assert.equal(type.length, 4);
@@ -1416,6 +1422,130 @@ test('Real FFmpeg E2E test (when /usr/bin/ffmpeg is present): SyntheticFfmpegMed
     mediaSource?.destroy();
     hkVideoReceiver.close();
     hkAudioReceiver.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Ring OAuth refresh hardening, RFC 6238 TOTP, offline HAPStatus, and 1.5s early Live View START ack', async () => {
+  installRingAuthHardening();
+
+  // 1. RFC 6238 SHA1 test vector ("12345678901234567890" -> Base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ at t=59s -> 287082)
+  assert.equal(generateTotpCode('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 59_000), '287082');
+  assert.ok(getDeterministicRingSystemId().length >= 5);
+
+  // 2. RingRestClient OAuth hardening: retries 502 without wiping refreshToken, preserves refreshToken & clears _authPromise on timeout, clears only on 401 invalid_grant
+  const req = createRequire(import.meta.url);
+  const { RingRestClient } = req('ring-client-api/rest-client');
+
+  const initialWrapped = Buffer.from(JSON.stringify({ rt: 'rt-initial-1', hid: 'hid-fixed-1' })).toString('base64');
+  const rc = new RingRestClient({ refreshToken: initialWrapped, systemId: 'unit-test-system' });
+  rc._oauthSleepImpl = async () => {};
+
+  let calls = 0;
+  rc._oauthFetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return {
+        ok: false,
+        status: 502,
+        headers: new Map(),
+        text: async () => 'Bad Gateway',
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      text: async () => JSON.stringify({ access_token: 'acc-2', refresh_token: 'rt-rotated-2', expires_in: 3600 }),
+    };
+  };
+
+  const authOk = await rc.authPromise;
+  assert.equal(calls, 2);
+  assert.equal(authOk.access_token, 'acc-2');
+  assert.ok(rc.refreshToken && rc.refreshToken !== initialWrapped);
+
+  // Simulate mid-flight timeout: must NOT retry single-use token in tight loop, must NOT wipe refreshToken, and must clear _authPromise
+  rc.clearPreviousAuth();
+  const savedAfterRotate = rc.refreshToken;
+  let timeoutCalls = 0;
+  rc._oauthFetchImpl = async () => {
+    timeoutCalls += 1;
+    const err = new Error('The operation was aborted due to timeout');
+    err.name = 'TimeoutError';
+    throw err;
+  };
+  await assert.rejects(() => rc.authPromise, /Transient network error/);
+  assert.equal(timeoutCalls, 1);
+  assert.equal(rc.refreshToken, savedAfterRotate);
+  assert.equal(rc._authPromise, undefined);
+
+  // Definitive 401 invalid_grant: wipes refreshToken cleanly
+  rc._oauthFetchImpl = async () => ({
+    ok: false,
+    status: 401,
+    headers: new Map(),
+    text: async () => JSON.stringify({ error: 'invalid_grant', error_description: 'token is invalid or does not exists' }),
+  });
+  await assert.rejects(() => rc.authPromise, /Refresh token is not valid/);
+  assert.equal(rc.refreshToken, undefined);
+
+  // 3. Offline source returns SERVICE_COMMUNICATION_FAILURE (-70402) and slow battery wake triggers 1.5s early HAP ack
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ring-hksv-auth-hardening-'));
+  let doorbell = null;
+  try {
+    const { config, paths } = loadOrCreateConfig(tmpDir, { alwaysOnPrebuffer: false });
+    const offlineSource = new SyntheticFfmpegMediaSource({ isOffline: true });
+    doorbell = new RingHksvDoorbell({ config, paths, mediaSource: offlineSource });
+
+    const snapErr = await new Promise((resolve) => {
+      doorbell.handleSnapshotRequest({ width: 640, height: 360 }, (err) => resolve(err));
+    });
+    assert.equal(snapErr?.hapStatus, HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+
+    // Slow-wake source (1800ms > 1500ms early-ack threshold) that rejects late -> early callback() succeeds in ~1.5s and forceStopStreamingSession cleans up
+    const slowFailSource = new DeterministicTestMediaSource({ startupDelayMs: 1800, failFirstAttach: true });
+    doorbell.setMediaSource(slowFailSource);
+
+    let forceStoppedId = null;
+    doorbell.controller.forceStopStreamingSession = (sid) => {
+      forceStoppedId = sid;
+    };
+
+    await new Promise((resolve, reject) => {
+      doorbell.prepareStream(
+        {
+          sessionID: 'session-slow-battery',
+          sourceAddress: '127.0.0.1',
+          targetAddress: '127.0.0.1',
+          addressVersion: 'ipv4',
+          video: { port: 45123, srtpCryptoSuite: 0, srtp_key: crypto.randomBytes(16), srtp_salt: crypto.randomBytes(14) },
+          audio: { port: 45124, srtpCryptoSuite: 0, srtp_key: crypto.randomBytes(16), srtp_salt: crypto.randomBytes(14) },
+        },
+        (err, res) => (err ? reject(err) : resolve(res)),
+      );
+    });
+
+    const t0 = Date.now();
+    await new Promise((resolve, reject) => {
+      doorbell.handleStreamRequest(
+        {
+          sessionID: 'session-slow-battery',
+          type: StreamRequestTypes.START,
+          video: { width: 640, height: 360, fps: 15, max_bit_rate: 500, pt: 99, mtu: 1378 },
+          audio: { codec: 'OPUS', channel: 1, sample_rate: 24, max_bit_rate: 24, pt: 110, packet_time: 20 },
+        },
+        (err) => (err ? reject(err) : resolve()),
+      );
+    });
+    const ackElapsed = Date.now() - t0;
+    assert.ok(ackElapsed < 1750, `Expected early HAP ack <1750ms, got ${ackElapsed}ms`);
+
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(forceStoppedId, 'session-slow-battery');
+    assert.equal(doorbell.liveSessions.has('session-slow-battery'), false);
+  } finally {
+    doorbell?.destroy();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
