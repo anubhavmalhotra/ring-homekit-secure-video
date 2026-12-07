@@ -1301,7 +1301,7 @@ test('Real FFmpeg E2E test (when /usr/bin/ffmpeg is present): SyntheticFfmpegMed
     const combinedFmp4 = Buffer.concat([packets[0].data, packets[1].data]);
     await verifyMp4DecodesWithFfmpeg(ffmpegPath, combinedFmp4, { timeoutMs: 6000 });
 
-    // Verify with ffprobe that the fMP4 fragment starts with a video keyframe (flags=K) and contains both H.264 video (~48 frames for 2s) and AAC audio
+    // Verify with ffprobe that the fMP4 fragment starts with a video keyframe (flags=K) and contains both H.264 video (~24 frames for 1s) and AAC audio
     if (fs.existsSync('/usr/bin/ffprobe')) {
       const probeOut = execFileSync(
         '/usr/bin/ffprobe',
@@ -1310,8 +1310,8 @@ test('Real FFmpeg E2E test (when /usr/bin/ffmpeg is present): SyntheticFfmpegMed
       ).toString('utf8');
       const vPackets = probeOut.split('\n').filter((l) => l.includes('codec_type=video'));
       const aPackets = probeOut.split('\n').filter((l) => l.includes('codec_type=audio'));
-      assert.ok(vPackets.length >= 40, `Expected >= 40 video frames in 2s fragment, got ${vPackets.length}`);
-      assert.ok(aPackets.length >= 50, `Expected >= 50 audio frames in 2s fragment, got ${aPackets.length}`);
+      assert.ok(vPackets.length >= 20, `Expected >= 20 video frames in 1s fragment, got ${vPackets.length}`);
+      assert.ok(aPackets.length >= 25, `Expected >= 25 audio frames in 1s fragment, got ${aPackets.length}`);
       assert.match(vPackets[0], /flags=K/, 'First video packet in fragment must be an IDR keyframe');
     }
 
@@ -1548,4 +1548,91 @@ test('Ring OAuth refresh hardening, RFC 6238 TOTP, offline HAPStatus, and 1.5s e
     doorbell?.destroy();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Low-latency HKSV capture uses 1s fragments, low-delay FFmpeg probe flags, audio-free SDP when audio is disabled, and keyframe retries', async () => {
+  const hksvOpts = buildHksvFfmpegOptions(null, { includeAudio: false });
+  assert.equal(hksvOpts.fragmentDurationMs, 1000);
+  assert.deepEqual(hksvOpts.audio, ['-an']);
+  assert.equal(hksvOpts.includeAudio, false);
+
+  const rawSdp = [
+    'v=0',
+    'o=- 1 1 IN IP4 54.1.2.3',
+    's=RingLive',
+    'c=IN IP4 54.1.2.3',
+    't=0 0',
+    'm=audio 10000 RTP/AVP 111',
+    'a=rtpmap:111 opus/48000/2',
+    'm=video 20000 RTP/AVP 96',
+    'a=rtpmap:96 H264/90000',
+  ].join('\n');
+
+  const videoOnlySdp = cleanRingSdp(rawSdp, true, false);
+  assert.ok(!videoOnlySdp.includes('m=audio'));
+  assert.ok(videoOnlySdp.includes('m=video'));
+  assert.match(videoOnlySdp, /c=IN IP4 127\.0\.0\.1/);
+
+  const callAnswered = new ReplaySubject(1);
+  const usingOpus = new ReplaySubject(1);
+  const callEnded = new Subject();
+  const audioRtp = new Subject();
+  const videoRtp = new Subject();
+  let keyFrameCalls = 0;
+
+  callAnswered.next(rawSdp);
+  usingOpus.next(true);
+
+  const mockSession = {
+    hasEnded: false,
+    onCallEnded: callEnded,
+    onUsingOpus: usingOpus,
+    onAudioRtp: audioRtp,
+    onVideoRtp: videoRtp,
+    connection: {
+      onCallAnswered: callAnswered,
+      onError: new Subject(),
+    },
+    requestKeyFrame: () => {
+      keyFrameCalls++;
+    },
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ring-hksv-lowlat-'));
+  const fakeFfmpeg = path.join(tmpDir, 'fake-ffmpeg.sh');
+  fs.writeFileSync(fakeFfmpeg, '#!/bin/sh\nsleep 2\n', { mode: 0o755 });
+
+  let attached;
+  try {
+    attached = await attachConsumerToRingSession(
+      mockSession,
+      {
+        includeAudio: false,
+        audio: ['-an'],
+        video: [],
+        output: [],
+        input: [],
+      },
+      {
+        ffmpegPath: fakeFfmpeg,
+        label: 'TestLowLatency',
+        keyFrameRetryDelaysMs: [20, 45],
+      },
+    );
+
+    assert.ok(attached.ffmpegArgs.includes('-fflags'));
+    assert.ok(attached.ffmpegArgs.includes('+nobuffer+discardcorrupt'));
+    assert.ok(attached.ffmpegArgs.includes('-analyzeduration'));
+    assert.ok(attached.ffmpegArgs.includes('500000'));
+    assert.equal(audioRtp.observed, false, 'Audio RTP must not be subscribed when includeAudio is false');
+    assert.equal(videoRtp.observed, true);
+    assert.equal(keyFrameCalls, 1);
+
+    await new Promise((r) => setTimeout(r, 85));
+    assert.equal(keyFrameCalls, 3, 'Expected initial keyframe + 2 scheduled retries');
+  } finally {
+    attached?.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  assert.equal(videoRtp.observed, false);
 });

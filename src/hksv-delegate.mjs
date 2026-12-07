@@ -47,7 +47,7 @@ export const MAX_SINGLE_CLIP_BYTES = 128 * 1024 * 1024;
  * Live View never open conflicting calls to the doorbell.
  */
 export class RingCameraMediaSource {
-  constructor(camera, { ffmpegPath = '/usr/bin/ffmpeg', startupTimeoutMs = 7000, onEvent } = {}) {
+  constructor(camera, { ffmpegPath = '/usr/bin/ffmpeg', startupTimeoutMs = 10000, onEvent } = {}) {
     this.camera = camera;
     this.ffmpegPath = ffmpegPath;
     this.startupTimeoutMs = startupTimeoutMs;
@@ -94,6 +94,27 @@ export class RingCameraMediaSource {
 
   get isOffline() {
     return Boolean(this.camera.isOffline || (this.camera.restClient && !this.camera.restClient.refreshToken));
+  }
+
+  getDiagnostics() {
+    const data = this.camera?.data || {};
+    const settings = data.settings || {};
+    const features = data.features || {};
+    const zones = settings.motion_zones || {};
+    return {
+      batteryLevel: this.batteryLevel ?? null,
+      isCharging: this.isCharging,
+      powerMode: settings.power_mode ?? null,
+      motionDetectionEnabled: settings.motion_detection_enabled ?? features.motions_enabled ?? null,
+      motionSensitivity: zones.sensitivity ?? null,
+      activeMotionFilter: zones.active_motion_filter ?? null,
+      motionFrequency: settings.motion_snooze_preset_profile ?? null,
+      pirMotionZones: settings.pir_motion_zones ?? null,
+      pirSettings: settings.pir_settings ?? null,
+      advancedMotionEnabled: settings.advanced_motion_detection_enabled ?? features.advanced_motion_enabled ?? null,
+      peopleOnlyMode:
+        settings.advanced_motion_detection_human_only_mode ?? features.people_only_enabled ?? null,
+    };
   }
 
   startEventListeners() {
@@ -376,6 +397,7 @@ export class RingHksvDoorbell {
       localClipsSaved: 0,
       lastEventAt: null,
       lastEventType: null,
+      lastEventCaptureMs: null,
       lastClipPath: null,
       lastError: null,
     };
@@ -866,7 +888,8 @@ export class RingHksvDoorbell {
       return;
     }
 
-    this.stats.lastEventAt = new Date().toISOString();
+    const eventStartedAt = Date.now();
+    this.stats.lastEventAt = new Date(eventStartedAt).toISOString();
     this.stats.lastEventType = type;
 
     if (type === 'ding') {
@@ -896,6 +919,7 @@ export class RingHksvDoorbell {
       if (this.destroyed || !this.isHomeKitCameraActive() || this.captureHub !== targetHub) {
         return;
       }
+      this.stats.lastEventCaptureMs = Date.now() - eventStartedAt;
       this.#setMotionDetected(true);
     } catch (err) {
       this.stats.lastError = `Event capture failed: ${err.message}`;

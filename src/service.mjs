@@ -96,12 +96,14 @@ export async function startService({
 
     const writeStatus = () => {
       if (!doorbell) return;
+      const ringDiagnostics = doorbell.mediaSource?.getDiagnostics?.() || null;
       const payload = {
         updatedAt: new Date().toISOString(),
         pid: process.pid,
         ringState,
         ringCameraName,
         ringCameraId,
+        ...(ringDiagnostics ? { ringDiagnostics } : {}),
         ...doorbell.getStatus(),
       };
       try {

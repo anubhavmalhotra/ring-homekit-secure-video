@@ -53,12 +53,13 @@ export function mapH264Level(levelEnum) {
  * Rewrites Ring SDP media sections so connection addresses are strictly `127.0.0.1`
  * for use with FFmpeg's `-localaddr 127.0.0.1`.
  */
-export function cleanRingSdp(sdp, includeVideo = true) {
+export function cleanRingSdp(sdp, includeVideo = true, includeAudio = true) {
   const mediaSections = String(sdp || '')
     .split('\nm=')
     .slice(1)
     .map((section) => 'm=' + section)
     .filter((section) => includeVideo || !section.startsWith('m=video'))
+    .filter((section) => includeAudio || !section.startsWith('m=audio'))
     .map((section) => {
       const replaced = section.replace(/^c=IN IP[46] .*$/gm, 'c=IN IP4 127.0.0.1');
       if (!/^c=IN IP4 127\.0\.0\.1$/m.test(replaced)) {
@@ -676,7 +677,7 @@ export function buildHksvFfmpegOptions(recordingConfig, { includeAudio = true } 
   const profile = mapH264Profile(recordingConfig?.videoCodec?.parameters?.profile);
   const level = mapH264Level(recordingConfig?.videoCodec?.parameters?.level);
 
-  const keyframeIntervalSec = Math.max(1, Math.min(2, Math.round(Math.min(iFrameIntervalMs, fragmentLengthMs) / 1000)));
+  const keyframeIntervalSec = 1;
   const gopFrames = Math.max(15, fps * keyframeIntervalSec);
   const fragmentDurationMs = keyframeIntervalSec * 1000;
 
@@ -1297,6 +1298,15 @@ export class SafeReturnAudioTranscoder {
  * Enforces a single overall startup deadline, AbortSignal cancellation, observable unsubscription,
  * and `-localaddr 127.0.0.1 -sdp_flags filter_src` loopback isolation.
  */
+export const DEFAULT_RING_FFMPEG_INPUT_ARGS = Object.freeze([
+  '-fflags', '+nobuffer+discardcorrupt',
+  '-flags', 'low_delay',
+  '-analyzeduration', '500000',
+  '-probesize', '500000',
+]);
+
+export const KEYFRAME_RETRY_DELAYS_MS = Object.freeze([150, 350, 750]);
+
 export async function attachConsumerToRingSession(
   session,
   ffmpegOptions,
@@ -1305,8 +1315,9 @@ export async function attachConsumerToRingSession(
     label = 'RingConsumer',
     onExit,
     signal,
-    startupTimeoutMs = 7000,
+    startupTimeoutMs = 10000,
     deadlineMs = null,
+    keyFrameRetryDelaysMs = KEYFRAME_RETRY_DELAYS_MS,
   } = {},
 ) {
   if (session.hasEnded) {
@@ -1327,12 +1338,20 @@ export async function attachConsumerToRingSession(
     throw err;
   }
   const subscriptions = [];
+  const keyFrameTimers = [];
   let stopped = false;
   let ff = null;
+
+  const clearKeyFrameTimers = () => {
+    while (keyFrameTimers.length > 0) {
+      clearTimeout(keyFrameTimers.pop());
+    }
+  };
 
   const stopConsumer = () => {
     if (stopped) return;
     stopped = true;
+    clearKeyFrameTimers();
     for (const sub of subscriptions) {
       try {
         sub.unsubscribe();
@@ -1382,20 +1401,34 @@ export async function attachConsumerToRingSession(
     }
 
     const transcodeVideoStream = ffmpegOptions.video !== false;
+    const includeAudioInput =
+      ffmpegOptions.includeAudio !== false &&
+      !(Array.isArray(ffmpegOptions.audio) && ffmpegOptions.audio.includes('-an'));
+    const lowLatencyArgs =
+      ffmpegOptions.lowLatencyInput === false ? [] : DEFAULT_RING_FFMPEG_INPUT_ARGS;
     const ffmpegInputArgs = [
       '-hide_banner',
       '-loglevel', 'error',
+      ...lowLatencyArgs,
       '-protocol_whitelist', 'pipe,udp,rtp,file,crypto',
       '-localaddr', '127.0.0.1',
-      ...(usingOpus ? ['-acodec', 'libopus'] : []),
+      ...(includeAudioInput && usingOpus ? ['-acodec', 'libopus'] : []),
       '-f', 'sdp',
       ...(ffmpegOptions.input || []),
       '-i', 'pipe:0',
     ];
 
-    const inputSdp = cleanRingSdp(ringSdp, transcodeVideoStream)
+    const inputSdp = cleanRingSdp(ringSdp, transcodeVideoStream, includeAudioInput)
       .replace(/m=audio \d+/, `m=audio ${audioPort}`)
       .replace(/m=video \d+/, `m=video ${videoPort}`);
+
+    const origStdoutCallback = ffmpegOptions.stdoutCallback;
+    const wrappedStdoutCallback = origStdoutCallback
+      ? (chunk) => {
+          clearKeyFrameTimers();
+          origStdoutCallback(chunk);
+        }
+      : undefined;
 
     ff = new SpawnedFfmpeg({
       ffmpegArgs: ffmpegInputArgs.concat(
@@ -1404,7 +1437,7 @@ export async function attachConsumerToRingSession(
         ...(ffmpegOptions.output || []),
       ),
       ffmpegPath,
-      stdoutCallback: ffmpegOptions.stdoutCallback,
+      stdoutCallback: wrappedStdoutCallback,
       exitCallback: () => stopConsumer(),
       logLabel: label,
       logger: {
@@ -1413,18 +1446,20 @@ export async function attachConsumerToRingSession(
       },
     });
 
-    subscriptions.push(
-      session.onAudioRtp
-        .pipe(
-          concatMap((rtp) => {
-            if (stopped) return Promise.resolve();
-            return new Promise((resolve) => {
-              senderSocket.socket.send(rtp.serialize(), audioPort, '127.0.0.1', () => resolve());
-            });
-          }),
-        )
-        .subscribe(),
-    );
+    if (includeAudioInput) {
+      subscriptions.push(
+        session.onAudioRtp
+          .pipe(
+            concatMap((rtp) => {
+              if (stopped) return Promise.resolve();
+              return new Promise((resolve) => {
+                senderSocket.socket.send(rtp.serialize(), audioPort, '127.0.0.1', () => resolve());
+              });
+            }),
+          )
+          .subscribe(),
+      );
+    }
 
     if (transcodeVideoStream) {
       subscriptions.push(
@@ -1447,9 +1482,24 @@ export async function attachConsumerToRingSession(
 
     ff.writeStdin(inputSdp);
     session.requestKeyFrame();
+    if (transcodeVideoStream && Array.isArray(keyFrameRetryDelaysMs)) {
+      for (const delayMs of keyFrameRetryDelaysMs) {
+        if (!Number.isFinite(delayMs) || delayMs <= 0) continue;
+        const timer = setTimeout(() => {
+          if (!stopped && !session.hasEnded) {
+            try {
+              session.requestKeyFrame();
+            } catch {}
+          }
+        }, delayMs);
+        timer.unref?.();
+        keyFrameTimers.push(timer);
+      }
+    }
 
     return {
       stop: stopConsumer,
+      ffmpegArgs: ffmpegInputArgs,
     };
   } catch (err) {
     stopConsumer();
