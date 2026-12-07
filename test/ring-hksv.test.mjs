@@ -1600,7 +1600,7 @@ test('Low-latency HKSV capture uses 1s fragments, low-delay FFmpeg probe flags, 
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ring-hksv-lowlat-'));
   const fakeFfmpeg = path.join(tmpDir, 'fake-ffmpeg.sh');
-  fs.writeFileSync(fakeFfmpeg, '#!/bin/sh\nsleep 2\n', { mode: 0o755 });
+  fs.writeFileSync(fakeFfmpeg, '#!/bin/sh\nexec sleep 2\n', { mode: 0o755 });
 
   let attached;
   try {
